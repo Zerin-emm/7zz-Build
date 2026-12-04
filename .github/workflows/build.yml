@@ -1,0 +1,212 @@
+# =====================================================================
+#  build —— 从官方 7-Zip 源码构建带 NSIS 脚本反编译的 7zz.exe
+#
+#  每日 08:00 (Asia/Shanghai) 检查 ip7z/7zip 是否发了新版本；
+#  有则构建、验证、发布 release。release 的 tag 直接沿用 7-Zip 版本号。
+#
+#  cron 是 UTC：0 0 * * * == 08:00 Asia/Shanghai
+#
+#  产物：7z<ver>-nsis-x64.7zz.exe + SHA256SUMS.txt + patch + License
+#  下游：NSIS-Kit 仓库按 latest release 的 tag 判断是否需要重新打包
+# =====================================================================
+name: build
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '7-Zip 版本（留空=自动取最新）'
+        required: false
+        default: ''
+      force:
+        description: '强制重建（同版本覆盖发布）'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: ip7z/7zip
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---------- 1. 解析版本 + 判断是否需要构建 ----------
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ github.event.inputs.version }}'
+          if (-not $ver) {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:UPSTREAM_REPO/releases/latest" `
+                     -Headers @{ 'User-Agent' = '7zz-build-ci' }
+            $ver = $rel.tag_name
+          }
+          $compact = $ver.Replace('.', '')
+
+          # 本仓库是否已发过同版本
+          $exists = $false
+          try {
+            $r = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$ver" `
+                   -Headers @{ 'User-Agent' = '7zz-build-ci'; Authorization = "Bearer $env:GH_TOKEN" } `
+                   -ErrorAction Stop
+            $exists = $true
+          } catch { $exists = $false }
+
+          $force = '${{ github.event.inputs.force }}' -eq 'true'
+          $need = (-not $exists) -or $force
+          $reason = if (-not $exists) { '首次构建' } elseif ($force) { '强制重建' } else { '已存在同版本 release' }
+
+          "ver=$ver"              | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "compact=$compact"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "need=$($need.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          @"
+          ### 构建判定
+          | 项 | 值 |
+          |---|---|
+          | 上游最新 | ``$ver`` |
+          | 已有同版本 | $exists |
+          | 需要构建 | $need（$reason） |
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+      # ---------- 2. 下载并校验源码 ----------
+      - name: Download source
+        if: steps.meta.outputs.need == 'true'
+        id: src
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.meta.outputs.ver }}'
+          $compact = '${{ steps.meta.outputs.compact }}'
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:UPSTREAM_REPO/releases/tags/$ver" `
+                   -Headers @{ 'User-Agent' = '7zz-build-ci' }
+          $asset = $rel.assets | Where-Object { $_.name -eq "7z$compact-src.7z" }
+          if (-not $asset) { throw "release $ver 里找不到 7z$compact-src.7z" }
+
+          New-Item -ItemType Directory -Path work -Force | Out-Null
+          $pkg = "work/7z$compact-src.7z"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $pkg -UseBasicParsing
+
+          $actual = (Get-FileHash $pkg -Algorithm SHA256).Hash.ToLower()
+          $expect = $asset.digest -replace '^sha256:', ''
+          if ($expect -and $actual -ne $expect) { throw "源码哈希不符：期望 $expect，实际 $actual" }
+          "src_sha256=$actual" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "源码 SHA256 = $actual"
+
+      # ---------- 3. 解压 + 打 patch ----------
+      - name: Patch NSIS_SCRIPT
+        if: steps.meta.outputs.need == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compact = '${{ steps.meta.outputs.compact }}'
+          $seven = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+          if (-not $seven) { $seven = 'C:\Program Files\7-Zip\7z.exe' }
+          & $seven x "work/7z$compact-src.7z" -owork/src -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "解压源码失败" }
+
+          Push-Location work/src
+          git apply --verbose --whitespace=nowarn ..\..\patches\0001-enable-nsis-script.patch
+          if ($LASTEXITCODE -ne 0) { throw "patch 应用失败" }
+          Pop-Location
+
+          $h = Get-Content 'work/src/CPP/7zip/Archive/Nsis/NsisIn.h' -Raw
+          if ($h -notmatch '(?m)^#define NSIS_SCRIPT') { throw "patch 后未检测到 #define NSIS_SCRIPT" }
+          Write-Host "patch 已生效：NSIS_SCRIPT 已定义"
+
+      # ---------- 4. 构建 ----------
+      - name: Setup MSVC
+        if: steps.meta.outputs.need == 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build
+        if: steps.meta.outputs.need == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location 'work/src/CPP/7zip/Bundles/Alone2'
+          nmake PLATFORM=x64
+          if ($LASTEXITCODE -ne 0) { throw "nmake 失败，exit $LASTEXITCODE" }
+          Pop-Location
+          $exe = 'work/src/CPP/7zip/Bundles/Alone2/x64/7zz.exe'
+          if (-not (Test-Path $exe)) { throw "找不到产物" }
+          Write-Host "产物 $([math]::Round((Get-Item $exe).Length/1KB,0)) KB"
+
+      # ---------- 5. 功能断言 ----------
+      - name: Verify NSIS script decompilation
+        if: steps.meta.outputs.need == 'true'
+        shell: pwsh
+        run: |
+          ./tools/verify-7zz.ps1 -Exe 'work/src/CPP/7zip/Bundles/Alone2/x64/7zz.exe' -Sample 'samples/smoke-setup.exe'
+
+      # ---------- 6. 打包 ----------
+      - name: Package
+        if: steps.meta.outputs.need == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.meta.outputs.ver }}'
+          $compact = '${{ steps.meta.outputs.compact }}'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $out = "dist/7z$compact-nsis-x64.7zz.exe"
+          Copy-Item 'work/src/CPP/7zip/Bundles/Alone2/x64/7zz.exe' $out
+          $hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $out -Leaf)" | Out-File 'dist/SHA256SUMS.txt' -Encoding ascii
+          Copy-Item 'patches/0001-enable-nsis-script.patch' 'dist/' -Force
+          Copy-Item '7-Zip-License.txt' 'dist/' -Force
+
+          $verInfo = (Get-Item $out).VersionInfo
+          @"
+          # 7-Zip $ver (NSIS script decompile)
+
+          | 项 | 值 |
+          |---|---|
+          | 上游版本 | ``$ver`` |
+          | 源码 SHA256 | ``${{ steps.src.outputs.src_sha256 }}`` |
+          | 产物 SHA256 | ``$hash`` |
+          | 构建工具 | MSVC x64 / nmake PLATFORM=x64 |
+          | 验证 | 解 ``samples/smoke-setup.exe`` 必须产出 ``[NSIS].nsi`` |
+          | 产物版本信息 | $($verInfo.FileVersion) / $($verInfo.FileDescription) |
+
+          构建方式：官方源码 + ``patches/0001-enable-nsis-script.patch``
+          （把 ``NsisIn.h`` 的 ``// #define NSIS_SCRIPT`` 取消注释）。
+          官方发行版自 15.05 起关闭此功能，故需自行构建。
+
+          附 ``SHA256SUMS.txt``、patch 与 7-Zip 许可证。
+          "@ | Out-File 'dist/RELEASE_NOTES.md' -Encoding UTF8
+          Write-Host "产物 SHA256 = $hash"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.meta.outputs.need == 'true'
+        with:
+          name: 7zz
+          path: dist/*
+
+      # ---------- 7. 发布（tag 直接沿用 7-Zip 版本号）----------
+      - name: Publish release
+        if: steps.meta.outputs.need == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.meta.outputs.ver }}'
+          $notes = Get-Content 'dist/RELEASE_NOTES.md' -Raw
+          gh release view $ver 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $ver 已存在，覆盖附件"
+            gh release upload $ver (Get-ChildItem dist -File | ForEach-Object { $_.FullName }) --clobber
+          } else {
+            gh release create $ver (Get-ChildItem dist -File | ForEach-Object { $_.FullName }) `
+              --title "7-Zip $ver (NSIS script decompile)" `
+              --notes $notes
+          }
